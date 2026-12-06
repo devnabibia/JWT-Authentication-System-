@@ -3,7 +3,6 @@ package main
 import (
  "net/http"
  "encoding/json"
- "context"
  "net/http/httptest"
  "strings"
  "testing"
@@ -79,8 +78,8 @@ func TestRefreshRotationAndLogoutRevocation(t *testing.T) {
  if replay:=refresh(first.RefreshToken);replay.Code!=http.StatusUnauthorized { t.Fatalf("old refresh token replay status %d",replay.Code) }
 
  logoutReq:=httptest.NewRequest(http.MethodPost,"/api/v1/auth/logout",strings.NewReader(`{"refresh_token":"`+second.RefreshToken+`"}`))
- logoutReq=logoutReq.WithContext(context.WithValue(logoutReq.Context(),contextKey{},User{ID:func()string{ app.mu.Lock();defer app.mu.Unlock();for _,u:=range app.db.Users{return u.ID};return "" }()}))
- logoutResp:=httptest.NewRecorder();app.logout(logoutResp,logoutReq)
+ logoutReq.Header.Set("Authorization","Bearer "+second.AccessToken)
+ logoutResp:=httptest.NewRecorder();app.auth(app.logout)(logoutResp,logoutReq)
  if logoutResp.Code!=http.StatusOK { t.Fatalf("logout status %d: %s",logoutResp.Code,logoutResp.Body.String()) }
  if revoked:=refresh(second.RefreshToken);revoked.Code!=http.StatusUnauthorized { t.Fatalf("revoked refresh token status %d",revoked.Code) }
 }
