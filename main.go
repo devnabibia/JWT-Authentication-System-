@@ -1,6 +1,7 @@
 package main
 
 import (
+ "context"
  "crypto/hmac"
  "crypto/rand"
  "crypto/sha256"
@@ -58,6 +59,8 @@ func newApp(path,access,refresh string)(*App,error){
  a.db=database{Users:map[string]User{},Sessions:map[string]Session{}}
  b,err:=os.ReadFile(path); if err==nil { if err=json.Unmarshal(b,&a.db); err!=nil{return nil,fmt.Errorf("decode database: %w",err)} } else if !errors.Is(err,os.ErrNotExist){return nil,err}
  if a.db.Users==nil {a.db.Users=map[string]User{}}; if a.db.Sessions==nil {a.db.Sessions=map[string]Session{}}
+ // Optional administrator bootstrap; no default credentials are created.
+ if name,pw:=os.Getenv("ADMIN_USERNAME"),os.Getenv("ADMIN_PASSWORD"); name!=""&&pw!="" { email:=strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))); if email==""||len(pw)<10{return nil,errors.New("ADMIN_EMAIL and an ADMIN_PASSWORD of at least 10 characters are required for admin bootstrap")}; found:=false; for _,u:=range a.db.Users { if u.Role=="admin" {found=true;break} }; if !found { hash,e:=passwordHash(pw);if e!=nil{return nil,e};id,e:=randomID();if e!=nil{return nil,e};a.db.Users[id]=User{ID:id,Username:name,Email:email,PasswordHash:hash,Role:"admin",CreatedAt:time.Now().UTC()};if e=a.saveLocked();e!=nil{return nil,e} } }
  return a,nil
 }
 func (a *App) saveLocked()error{
@@ -81,13 +84,13 @@ func (a *App) register(w http.ResponseWriter,r *http.Request){var in credentials
 func (a *App) login(w http.ResponseWriter,r *http.Request){var in credentials;if !decode(w,r,&in){return};a.mu.Lock();var u User;for _,v:=range a.db.Users{if strings.EqualFold(v.Username,strings.TrimSpace(in.Username))||v.Email==strings.ToLower(strings.TrimSpace(in.Username)){u=v;break}};a.mu.Unlock();if u.ID==""||!verifyPassword(u.PasswordHash,in.Password){fail(w,401,"Invalid username or password");return};pair,rid,e:=a.issue(u);if e!=nil{fail(w,500,"Could not create session");return};a.mu.Lock();a.db.Sessions[tokenHash(pair.RefreshToken)]=Session{UserID:u.ID,ExpiresAt:time.Now().Add(refreshTTL)};e=a.saveLocked();a.mu.Unlock();if e!=nil{fail(w,500,"Could not save session");return};_ = rid;writeJSON(w,200,pair)}
 func (a *App) refresh(w http.ResponseWriter,r *http.Request){var in struct{RefreshToken string `json:"refresh_token"`};if !decode(w,r,&in){return};c,e:=verify(in.RefreshToken,a.refreshKey);if e!=nil||c.Type!="refresh"{fail(w,401,"Invalid refresh token");return};a.mu.Lock();defer a.mu.Unlock();key:=tokenHash(in.RefreshToken);s,ok:=a.db.Sessions[key];if !ok||s.UserID!=c.Sub||time.Now().After(s.ExpiresAt){fail(w,401,"Refresh token revoked or expired");return};u,ok:=a.db.Users[c.Sub];if !ok{delete(a.db.Sessions,key);_=a.saveLocked();fail(w,401,"Invalid session");return};pair,_,e:=a.issue(u);if e!=nil{fail(w,500,"Could not refresh session");return};delete(a.db.Sessions,key);a.db.Sessions[tokenHash(pair.RefreshToken)]=Session{UserID:u.ID,ExpiresAt:time.Now().Add(refreshTTL)};if e=a.saveLocked();e!=nil{fail(w,500,"Could not rotate session");return};writeJSON(w,200,pair)}
 func bearer(r *http.Request)string{v:=strings.TrimSpace(r.Header.Get("Authorization"));p:=strings.SplitN(v," ",2);if len(p)!=2||!strings.EqualFold(p[0],"Bearer"){return ""};return strings.TrimSpace(p[1])}
-func (a *App) auth(next http.HandlerFunc)http.HandlerFunc{return func(w http.ResponseWriter,r *http.Request){c,e:=verify(bearer(r),a.accessKey);if e!=nil||c.Type!="access"{fail(w,401,"Unauthorized");return};a.mu.Lock();u,ok:=a.db.Users[c.Sub];a.mu.Unlock();if !ok{fail(w,401,"Unauthorized");return};if u.Role!=c.Role{fail(w,401,"Session no longer valid");return};next(w,r.WithContext(contextWithUser(r,u))) }}
+func (a *App) auth(next http.HandlerFunc)http.HandlerFunc{return func(w http.ResponseWriter,r *http.Request){c,e:=verify(bearer(r),a.accessKey);if e!=nil||c.Type!="access"{fail(w,401,"Unauthorized");return};a.mu.Lock();u,ok:=a.db.Users[c.Sub];a.mu.Unlock();if !ok{fail(w,401,"Unauthorized");return};if u.Role!=c.Role{fail(w,401,"Session no longer valid");return};next(w,r.WithContext(context.WithValue(r.Context(),contextKey{},u))) }}
 // A private context key prevents collisions with other middleware.
 type contextKey struct{}
-func contextWithUser(r *http.Request,u User)*context.Context{return nil}
+func currentUser(r *http.Request) User { u,_:=r.Context().Value(contextKey{}).(User); return u }
 func (a *App) logout(w http.ResponseWriter,r *http.Request){var in struct{RefreshToken string `json:"refresh_token"`};if !decode(w,r,&in){return};a.mu.Lock();delete(a.db.Sessions,tokenHash(in.RefreshToken));e:=a.saveLocked();a.mu.Unlock();if e!=nil{fail(w,500,"Could not end session");return};writeJSON(w,200,map[string]string{"message":"Logged out"})}
-func (a *App) me(w http.ResponseWriter,r *http.Request){writeJSON(w,200,map[string]string{"message":"Authenticated user"})}
+func (a *App) me(w http.ResponseWriter,r *http.Request){u:=currentUser(r);writeJSON(w,200,map[string]any{"id":u.ID,"username":u.Username,"email":u.Email,"role":u.Role,"created_at":u.CreatedAt})}
 func (a *App) general(w http.ResponseWriter,r *http.Request){writeJSON(w,200,map[string]string{"message":"General resource accessed successfully"})}
-func (a *App) admin(w http.ResponseWriter,r *http.Request){writeJSON(w,200,map[string]string{"message":"Admin resource accessed successfully"})}
+func (a *App) admin(w http.ResponseWriter,r *http.Request){if currentUser(r).Role!="admin"{fail(w,403,"Forbidden");return};writeJSON(w,200,map[string]string{"message":"Admin resource accessed successfully"})}
 func (a *App) rateLimit(next http.Handler)http.Handler{return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){ip:=strings.Split(r.RemoteAddr,":")[0];now:=time.Now();a.limiter.mu.Lock();hits:=a.limiter.hits[ip];fresh:=hits[:0];for _,t:=range hits{if now.Sub(t)<time.Minute{fresh=append(fresh,t)}};if len(fresh)>=60{a.limiter.mu.Unlock();fail(w,429,"Too many requests");return};a.limiter.hits[ip]=append(fresh,now);a.limiter.mu.Unlock();next.ServeHTTP(w,r)})}
 func (a *App) securityHeaders(next http.Handler)http.Handler{return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){w.Header().Set("X-Content-Type-Options","nosniff");w.Header().Set("X-Frame-Options","DENY");w.Header().Set("Referrer-Policy","no-referrer");w.Header().Set("Cache-Control","no-store");if r.Method==http.MethodOptions{w.WriteHeader(http.StatusNoContent);return};next.ServeHTTP(w,r)})}
