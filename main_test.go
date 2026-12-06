@@ -1,0 +1,52 @@
+package main
+
+import (
+ "net/http"
+ "net/http/httptest"
+ "strings"
+ "testing"
+ "time"
+)
+
+func TestPasswordHashAndVerify(t *testing.T) {
+ encoded,err:=passwordHash("correct horse battery staple")
+ if err!=nil {t.Fatal(err)}
+ if verifyPassword(encoded,"wrong password") {t.Fatal("wrong password accepted")}
+ if !verifyPassword(encoded,"correct horse battery staple") {t.Fatal("valid password rejected")}
+}
+func TestJWTSignAndVerify(t *testing.T) {
+ app,err:=newApp(t.TempDir()+"/auth.json",strings.Repeat("a",40),strings.Repeat("b",40))
+ if err!=nil {t.Fatal(err)}
+ now:=time.Now()
+ token,err:=app.sign(claims{Sub:"user-1",Role:"user",Type:"access",JTI:"token-1",Iss:issuer,Iat:now.Unix(),Exp:now.Add(time.Minute).Unix()},app.accessKey)
+ if err!=nil {t.Fatal(err)}
+ got,err:=verify(token,app.accessKey)
+ if err!=nil {t.Fatal(err)}
+ if got.Sub!="user-1"||got.Type!="access" {t.Fatalf("unexpected claims: %+v",got)}
+ if _,err=verify(token,app.refreshKey);err==nil {t.Fatal("token verified with wrong key")}
+}
+func TestExpiredJWTRejected(t *testing.T) {
+ key:=[]byte(strings.Repeat("x",40))
+ now:=time.Now()
+ token,err:=(&App{}).sign(claims{Sub:"u",Role:"user",Type:"access",JTI:"j",Iss:issuer,Iat:now.Add(-time.Hour).Unix(),Exp:now.Add(-time.Minute).Unix()},key)
+ if err!=nil {t.Fatal(err)}
+ if _,err=verify(token,key);err==nil {t.Fatal("expired token accepted")}
+}
+func TestBearerParsing(t *testing.T) {
+ r:=httptest.NewRequest(http.MethodGet,"/",nil)
+ r.Header.Set("Authorization","Bearer abc.def")
+ if bearer(r)!="abc.def" {t.Fatal("Bearer token not parsed")}
+ r.Header.Set("Authorization","abc.def")
+ if bearer(r)!="" {t.Fatal("raw token should be rejected")}
+}
+func TestRegistrationAndLogin(t *testing.T) {
+ app,err:=newApp(t.TempDir()+"/auth.json",strings.Repeat("a",40),strings.Repeat("b",40))
+ if err!=nil {t.Fatal(err)}
+ body:=`{"username":"tester","email":"tester@example.com","password":"a-long-test-password"}`
+ rec:=httptest.NewRecorder()
+ app.register(rec,httptest.NewRequest(http.MethodPost,"/api/v1/auth/register",strings.NewReader(body)))
+ if rec.Code!=http.StatusCreated {t.Fatalf("register status %d: %s",rec.Code,rec.Body.String())}
+ rec=httptest.NewRecorder()
+ app.login(rec,httptest.NewRequest(http.MethodPost,"/api/v1/auth/login",strings.NewReader(`{"username":"tester","password":"a-long-test-password"}`)))
+ if rec.Code!=http.StatusOK {t.Fatalf("login status %d: %s",rec.Code,rec.Body.String())}
+}
